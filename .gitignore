@@ -1,0 +1,9 @@
+*.exe
+*.ini
+*.ini.*
+*.log*
+*.stats*
+*.zip
+*.prev
+*.inuse
+.vscode/
