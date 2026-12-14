@@ -118,6 +118,7 @@ struct Config {
     int ScheduledMinMemoryPercent = 60;
     bool AdaptiveCleaning = false;
     bool ProtectForegroundProcess = false;
+    bool gameGuard = true;
     bool DeferWhenFullscreen = true;
     int EmergencyMemoryPercent = 95;
     bool MonitorRecovery = true;
@@ -525,6 +526,8 @@ L"; 自动清理保护前台进程，跳过全局工作集修剪\r\n"
 L"ProtectForegroundProcess = false\r\n"
 L"; 全屏期间跳过本次自动清理\r\n"
 L"DeferWhenFullscreen = true\r\n"
+L"; 游戏保护：全屏时暂停图表和进程榜。常规热键与紧急自动清理只修剪后台非外壳进程。\r\n"
+L"GameGuard = true\r\n"
 L"; 达到此占用率解除全屏和前台保护\r\n"
 L"EmergencyMemoryPercent = 95\r\n"
 L"; 记录清理后 1、5、10 分钟内存变化\r\n"
@@ -933,6 +936,7 @@ static void LoadConfig()
     g_cfg.ScheduledMinMemoryPercent = ClampInt(GetIntKv(kv, "scheduledminmemorypercent", 60), 0, 100);
     g_cfg.AdaptiveCleaning = GetBoolKv(kv, "adaptivecleaning", false);
     g_cfg.ProtectForegroundProcess = GetBoolKv(kv, "protectforegroundprocess", false);
+    g_cfg.gameGuard = GetBoolKv(kv,"gameguard",true);
     g_cfg.DeferWhenFullscreen = GetBoolKv(kv, "deferwhenfullscreen", true);
     g_cfg.EmergencyMemoryPercent = ClampInt(GetIntKv(kv, "emergencymemorypercent", 95), 1, 100);
     g_cfg.MonitorRecovery = GetBoolKv(kv, "monitorrecovery", true);
@@ -2274,6 +2278,20 @@ static bool Fullscreen(HWND window)
     return rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom;
 }
 
+// 只保护触发时的前台 PID。轻度策略禁用全局修剪、写回、待机清理及升级。
+static bool ProtectGame(PassPolicy& policy, HWND front)
+{
+    if (!GetWindowThreadProcessId(front,&policy.foreground) || !policy.foreground ||
+        !g_cfg.trimWorkingSets) {
+        LogLine(L"全屏保护：无法确认前台进程或已关闭工作集修剪，跳过");
+        return false;
+    }
+    policy.strategy=STRAT_GENTLE;
+    policy.adaptive=true;
+    LogLine(L"全屏保护：仅修剪后台非外壳进程，跳过 PID %lu",policy.foreground);
+    return true;
+}
+
 static HWND dashboard;
 static std::wstring lastAction;
 static void StartClean(const wchar_t* reason, bool automatic, bool adaptiveAllowed, bool standby=false)
@@ -2288,15 +2306,21 @@ static void StartClean(const wchar_t* reason, bool automatic, bool adaptiveAllow
     MemInfo mi = GetMemInfo();
     if (!mi.totalMB || (automatic && g_paused)) { LogLine(L"%ls跳过：暂停或读数无效", reason); return; }
     PassPolicy policy{g_cfg.strategy, 0, adaptiveAllowed && g_cfg.AdaptiveCleaning};
+    HWND front = GetForegroundWindow();
+    bool full = !standby && Fullscreen(front);
     if (automatic && mi.loadPct < g_cfg.EmergencyMemoryPercent) {
-        HWND front = GetForegroundWindow();
-        if (g_cfg.DeferWhenFullscreen && Fullscreen(front)) {
+        if (g_cfg.DeferWhenFullscreen && full) {
             LogLine(L"%ls跳过：前台全屏", reason);
             return;
         }
         if (g_cfg.ProtectForegroundProcess && front) GetWindowThreadProcessId(front, &policy.foreground);
     }
-    if (policy.adaptive && mi.loadPct < 85 && mi.loadPct < g_cfg.EmergencyMemoryPercent) {
+    if (full && g_cfg.gameGuard) {
+        if (!ProtectGame(policy,front)) {
+            lastAction=L"全屏保护：无法确认前台进程或已关闭工作集修剪，本轮跳过。";
+            return;
+        }
+    } else if (policy.adaptive && mi.loadPct < 85 && mi.loadPct < g_cfg.EmergencyMemoryPercent) {
         if (mi.loadPct < 60) { LogLine(L"%ls跳过：低于分级下限", reason); return; }
         policy.strategy = (std::min)(policy.strategy, int(mi.loadPct < 75 ? STRAT_GENTLE : STRAT_BALANCED));
     }
@@ -2451,7 +2475,7 @@ static bool hotkeyActive;
 static bool startVisible;
 
 static constexpr int HOTKEY_CLEAN = 71;
-static constexpr int ID_APPLY = 3000, ID_THRESHOLD = 3001, ID_INTERVAL = 3002, ID_KEY = 3003, ID_MODE = 3004;
+static constexpr int ID_APPLY = 3000, ID_THRESHOLD = 3001, ID_INTERVAL = 3002, ID_KEY = 3003, ID_MODE = 3004, ID_GUARD = 3005;
 
 static bool ParseShortcut(std::wstring key, UINT& mods, UINT& vk)
 {
@@ -2544,7 +2568,7 @@ static void ScanTop()
 
 static void SampleDashboard(HWND w)
 {
-    if (IsIconic(w)) return;
+    if (IsIconic(w) || (g_cfg.gameGuard && Fullscreen(GetForegroundWindow()))) return;
     auto now = GetTickCount64();
     live.ram = GetMemInfo();
     live.pages = {};
@@ -2559,15 +2583,25 @@ static void SampleDashboard(HWND w)
     }
     live.history[live.count++] = {live.ram.totalMB ? 100.0 * live.ram.usedMB / live.ram.totalMB : -1,
         ok && live.pages.total ? 100.0 * live.pages.used / live.pages.total : -1, now};
-    if (now >= live.nextScan) { ScanTop(); live.nextScan = now + 5000; }
+    if (!worker && now >= live.nextScan) { ScanTop(); live.nextScan = now + 5000; }
     InvalidateRect(w, NULL, FALSE);
 }
 
 static int dpi = 96;
 static int Px(int n) { return MulDiv(n, dpi, 96); }
 static HFONT fonts[3];
-static constexpr COLORREF ink = RGB(24,40,60), muted = RGB(80,100,122),
-    teal = RGB(0,123,111), purple = RGB(104,77,199), red = RGB(191,46,52);
+static constexpr COLORREF ink=RGB(22,38,59), muted=RGB(81,100,125),
+    teal=RGB(0,118,103), purple=RGB(105,74,196), red=RGB(187,45,62),
+    paper=RGB(255,255,255), canvas=RGB(239,244,248), edge=RGB(219,228,236);
+static void Panel(HDC dc,int x,int y,int width,int height,COLORREF color,int radius=10)
+{
+    auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    auto pen=SelectObject(dc,GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc,color);
+    RoundRect(dc,Px(x),Px(y),Px(x+width)+1,Px(y+height)+1,Px(2*radius),Px(2*radius));
+    SelectObject(dc,brush);
+    SelectObject(dc,pen);
+}
 static void Box(HDC dc, int x, int y, int width, int height, COLORREF color)
 {
     RECT r{Px(x),Px(y),Px(x+width),Px(y+height)};
@@ -2587,31 +2621,43 @@ static void PaintMonitor(HDC dc)
     const auto& m = live.ram;
     bool alert = m.loadPct >= 90;
     COLORREF accent = alert ? red : teal;
-    Box(dc,0,0,630,590,alert ? RGB(255,240,238) : RGB(241,246,250));
+    Box(dc,0,0,630,618,canvas);
     SetBkMode(dc,TRANSPARENT);
-    Label(dc,22,13,295,L"MemTuner   /   实时监控",ink,1);
-    Label(dc,300,13,308,alert ? L"高内存占用  ·  ≥ 90%" :
+    Box(dc,0,0,630,58,alert?RGB(142,34,53):ink);
+    for (int i=0;i<4;++i) {
+        const int bars[]={9,17,13,23};
+        Panel(dc,21+i*6,40-bars[i],4,bars[i],alert?paper:RGB(83,224,193),2);
+    }
+    Label(dc,56,17,108,L"MemTuner",paper,1);
+    Label(dc,163,18,116,L"实时监控",RGB(201,216,235));
+    Label(dc,279,18,330,alert ? L"内存警报   /   90% 以上" :
         worker ? L"正在清理…" : g_paused ? L"自动监控已暂停" :
-        IsElevated() ? L"管理员模式" : L"普通模式",accent,1,DT_RIGHT);
-    Box(dc,20,48,590,204,RGB(255,255,255));
+        IsElevated() ? L"自动监控中    ·    管理员" : L"自动监控中    ·    普通权限",
+        alert?paper:RGB(135,238,214),0,DT_RIGHT);
+    Panel(dc,18,70,594,195,paper);
+    Box(dc,307,85,1,47,edge);
     SYSTEM_INFO sys{};
     GetSystemInfo(&sys);
     for (int j=0;j<2;++j) {
-        int x = 36 + j*286;
+        int x = 36 + j*292;
         COLORREF c = j ? purple : accent;
-        Label(dc,x,57,102,j?L"分页文件":L"物理内存",c,1);
+        Panel(dc,x,88,9,9,c,5);
+        Label(dc,x+16,81,122,j?L"分页文件":L"物理内存",c,1);
         double pct = live.count ? (j?live.history[live.count-1].disk:live.history[live.count-1].ram) : -1;
         wchar_t text[96];
         if (pct >= 0) {
             swprintf(text,96,L"%.1f%%",pct);
-            Label(dc,x,79,122,text,c,2);
+            Label(dc,x,103,116,text,c,2);
             double scale = sys.dwPageSize / 1073741824.0;
             swprintf(text,96,L"%.2f / %.2f GiB",j?live.pages.used*scale:m.usedMB/1024.,
                      j?live.pages.total*scale:m.totalMB/1024.);
-            Label(dc,x+112,89,165,text,muted);
-        } else Label(dc,x,85,230,j && live.readable ? L"未启用" : L"无法读取",muted);
+            Label(dc,x+111,112,159,text,muted,0,DT_RIGHT);
+        } else Label(dc,x,110,230,j && live.readable ? L"未启用" : L"无法读取",muted);
     }
-    for (int i=0;i<=4;++i) Box(dc,36,124+24*i,555,1,RGB(225,232,240));
+    for (int i=0;i<=4;++i) {
+        Box(dc,36,149+21*i,516,1,edge);
+        if (!(i%2)) Label(dc,554,138+21*i,40,std::to_wstring(100-25*i)+L"%",muted,0,DT_RIGHT);
+    }
     for (int j=0;j<2 && live.count;++j) {
         HPEN pen = CreatePen(PS_SOLID,Px(2),j?purple:accent);
         HGDIOBJ old = SelectObject(dc,pen);
@@ -2621,35 +2667,44 @@ static void PaintMonitor(HDC dc)
             auto age = live.history[live.count-1].tick-p.tick;
             double v = j?p.disk:p.ram;
             if (age>60000 || v<0) { cont=false; continue; }
-            int x=Px(590-int(age*554/60000)), y=Px(220-int(v*.96));
+            int x=Px(551-int(age*515/60000)), y=Px(233-int(v*.84));
             if (cont && p.tick-live.history[i-1].tick<3500) LineTo(dc,x,y);
             else MoveToEx(dc,x,y,NULL);
-            if (i==live.count-1) LineTo(dc,x+Px(3),y);
+            if (i==live.count-1) {
+                auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+                SetDCBrushColor(dc,j?purple:accent);
+                Ellipse(dc,x-Px(3),y-Px(3),x+Px(3),y+Px(3));
+                SelectObject(dc,brush);
+            }
             cont=true;
         }
         SelectObject(dc,old); DeleteObject(pen);
     }
-    Label(dc,36,224,220,L"60 秒前",muted);
-    Label(dc,340,224,254,L"0 – 100%    /    现在",muted,0,DT_RIGHT);
-    Box(dc,20,262,590,164,RGB(255,255,255));
-    Label(dc,36,270,262,L"工作集最大的进程",ink,1);
-    Label(dc,300,270,104,L"PID",muted,0,DT_RIGHT);
-    Label(dc,420,270,174,L"工作集  /  MiB",muted,0,DT_RIGHT);
+    Label(dc,36,238,120,L"60 秒前",muted);
+    Label(dc,221,238,150,L"30 秒前",muted,0,DT_CENTER);
+    Label(dc,432,238,120,L"现在",muted,0,DT_RIGHT);
+    Panel(dc,18,275,594,162,paper);
+    Label(dc,36,284,262,L"内存占用前五名",ink,1);
+    Label(dc,276,284,80,L"PID",muted,0,DT_RIGHT);
+    Label(dc,378,284,216,L"工作集  /  MiB",muted,0,DT_RIGHT);
     for (int i=0;i<5;++i) {
         const auto& p=live.top[i];
         if (!p.pid) continue;
-        int y=297+24*i;
-        Label(dc,36,y,252,p.name);
-        Label(dc,300,y,104,std::to_wstring(p.pid),muted,0,DT_RIGHT);
-        Box(dc,424,y+8,80,6,RGB(231,238,246));
-        Box(dc,424,y+8,int(80.*p.ws/live.top[0].ws),6,accent);
+        int y=309+24*i;
+        Label(dc,36,y,28,L"0"+std::to_wstring(i+1),muted);
+        Label(dc,66,y,206,p.name);
+        Label(dc,276,y,80,std::to_wstring(p.pid),muted,0,DT_RIGHT);
+        Panel(dc,380,y+8,128,6,edge,3);
+        Panel(dc,380,y+8,(std::max)(3,int(128.*p.ws/live.top[0].ws)),6,accent,3);
         Label(dc,510,y,84,std::to_wstring(p.ws/1048576),ink,0,DT_RIGHT);
     }
-    Label(dc,22,441,78,L"触发阈值");
-    Label(dc,160,441,145,L"%      定时清理间隔");
-    Label(dc,369,441,140,L"分钟（0 关闭）");
-    Label(dc,22,481,76,L"全局热键");
-    Label(dc,22,518,586,lastAction.empty() ? L"热键  "+g_cfg.shortcut+
+    Panel(dc,18,447,594,87,paper);
+    Label(dc,32,460,72,L"触发阈值");
+    Label(dc,164,460,20,L"%");
+    Label(dc,200,460,80,L"定时间隔");
+    Label(dc,340,460,128,L"分钟（0 关闭）");
+    Label(dc,32,498,76,L"全局热键");
+    Label(dc,22,540,586,lastAction.empty() ? L"热键  "+g_cfg.shortcut+
           (hotkeyActive ? (g_cfg.standbyKey?L"  ·  仅清待机列表":L"  ·  立即优化") :
            ToLowerW(g_cfg.shortcut)==L"off"?L"  ·  已关闭":L"  ·  不可用，请检查配置或按键冲突") : lastAction, muted);
 }
@@ -2657,6 +2712,7 @@ static void PaintMonitor(HDC dc)
 static void SyncFields(HWND w)
 {
     SetDlgItemTextW(w,ID_KEY,g_cfg.shortcut.c_str());
+    CheckDlgButton(w,ID_GUARD,g_cfg.gameGuard?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(w,ID_MODE,g_cfg.standbyKey?BST_CHECKED:BST_UNCHECKED);
     SetDlgItemInt(w, ID_THRESHOLD, g_cfg.thresholdPct, FALSE);
     SetDlgItemInt(w, ID_INTERVAL, g_cfg.schedCleanEnabled ? g_cfg.schedCleanMin : 0, FALSE);
@@ -2715,6 +2771,7 @@ static bool SaveSchedule(HWND w)
         data+="\r\n"+key+" = "+value+"\r\n";
     };
     replace("CleanHotkey",WToUtf8(shortcut));
+    replace("GameGuard",IsDlgButtonChecked(w,ID_GUARD)==BST_CHECKED?"true":"false");
     replace("HotkeyStandbyOnly",IsDlgButtonChecked(w,ID_MODE)==BST_CHECKED?"true":"false");
     replace("MemoryThresholdPercent",std::to_string(threshold));
     replace("ScheduledCleanEnabled",interval?"true":"false");
@@ -2736,38 +2793,70 @@ static LRESULT CALLBACK MonitorProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
             fonts[i]=CreateFontW(-Px(i==2?26:i==1?16:14),0,0,0,i?600:400,FALSE,FALSE,FALSE,
                 DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
         auto child=[&](int id,const wchar_t* name,int x,int y,int width,bool edit=false) {
-            HWND h=CreateWindowExW(edit?WS_EX_CLIENTEDGE:0,edit?L"EDIT":L"BUTTON",name,
-                WS_CHILD|WS_VISIBLE|WS_TABSTOP|(edit?(id==ID_KEY?ES_AUTOHSCROLL:ES_NUMBER|ES_CENTER):(id==ID_MODE?BS_AUTOCHECKBOX:BS_PUSHBUTTON)),
+            HWND h=CreateWindowExW(0,edit?L"EDIT":L"BUTTON",name,
+                WS_CHILD|WS_VISIBLE|WS_TABSTOP|(edit?(WS_BORDER|(id==ID_KEY?ES_AUTOHSCROLL:ES_NUMBER|ES_CENTER)):((id==ID_MODE||id==ID_GUARD)?BS_AUTOCHECKBOX:BS_OWNERDRAW)),
                 Px(x),Px(y),Px(width),Px(30),w,(HMENU)(INT_PTR)id,g_hInst,NULL);
             if (!h) { LogLine(L"创建监控控件失败 %lu",GetLastError()); return; }
             SendMessageW(h,WM_SETFONT,(WPARAM)fonts[0],TRUE);
         };
-        child(ID_THRESHOLD,L"",98,437,55,true);
-        child(ID_INTERVAL,L"",303,437,60,true);
-        child(ID_KEY,L"",98,477,218,true);
+        child(ID_THRESHOLD,L"",101,456,56,true);
+        child(ID_INTERVAL,L"",269,456,64,true);
+        child(ID_GUARD,L"全屏游戏保护",478,456,120);
+        child(ID_KEY,L"",101,494,199,true);
         SendDlgItemMessageW(w,ID_KEY,EM_SETLIMITTEXT,40,0);
-        child(ID_MODE,L"热键仅清待机列表",330,477,165);
-        child(ID_APPLY,L"保存设置",505,477,104);
-        child(IDM_OPT_NOW,L"立即优化",20,546,140);
-        child(IDM_STANDBY,L"仅清待机列表",170,546,140);
-        child(IDM_OPEN_CFG,L"高级配置",320,546,140);
-        child(IDM_RELOAD_CFG,L"重载配置",470,546,140);
+        child(ID_MODE,L"热键仅清待机列表",316,494,156);
+        child(ID_APPLY,L"保存设置",478,494,118);
+        child(IDM_OPT_NOW,L"立即优化",18,570,141);
+        child(IDM_STANDBY,L"仅清待机列表",169,570,141);
+        child(IDM_OPEN_CFG,L"高级配置",320,570,141);
+        child(IDM_RELOAD_CFG,L"重载配置",471,570,141);
         SyncFields(w);
         SampleDashboard(w);
         ArmTimer(w,1,1000,NULL);
         return 0;
     }
+    case WM_SIZE:
+        if (wp==SIZE_MINIMIZED) KillTimer(w,1);
+        else if (dashboard) { SampleDashboard(w); ArmTimer(w,1,1000,NULL); }
+        return 0;
     case WM_TIMER: SampleDashboard(w); return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkColor((HDC)wp,paper);
+        SetTextColor((HDC)wp,ink);
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    case WM_DRAWITEM: {
+        auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if (item.CtlType!=ODT_BUTTON) break;
+        HDC dc=item.hDC;
+        int saved=SaveDC(dc);
+        bool primary=item.CtlID==IDM_OPT_NOW, apply=item.CtlID==ID_APPLY;
+        bool down=item.itemState&ODS_SELECTED;
+        int width=apply?118:141;
+        Box(dc,0,0,width,30,apply?paper:canvas);
+        Panel(dc,0,0,width,30,primary?(down?ink:teal):down?edge:apply?RGB(217,245,237):paper,7);
+        wchar_t title[64]{};
+        GetWindowTextW(item.hwndItem,title,64);
+        SetBkMode(dc,TRANSPARENT);
+        Label(dc,0,4,width,title,primary?paper:apply?teal:ink,0,DT_CENTER);
+        if (item.itemState&ODS_FOCUS) {
+            RECT rect=item.rcItem;
+            InflateRect(&rect,-3,-3);
+            DrawFocusRect(dc,&rect);
+        }
+        RestoreDC(dc,saved);
+        return TRUE;
+    }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc=BeginPaint(w,&ps);
         HDC back=CreateCompatibleDC(dc);
-        HBITMAP bitmap=CreateCompatibleBitmap(dc,Px(630),Px(590));
+        HBITMAP bitmap=CreateCompatibleBitmap(dc,Px(630),Px(618));
         if (back && bitmap) {
             HGDIOBJ old=SelectObject(back,bitmap);
             PaintMonitor(back);
-            BitBlt(dc,0,0,Px(630),Px(590),back,0,0,SRCCOPY);
+            BitBlt(dc,0,0,Px(630),Px(618),back,0,0,SRCCOPY);
             SelectObject(back,old);
         } else PaintMonitor(dc);
         if (back) DeleteDC(back);
@@ -2777,7 +2866,7 @@ static LRESULT CALLBACK MonitorProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_COMMAND:
         if (HIWORD(wp)!=BN_CLICKED) break;
-        if (LOWORD(wp)==ID_MODE || LOWORD(wp)==ID_KEY) return 0;
+        if (LOWORD(wp)==ID_GUARD || LOWORD(wp)==ID_MODE || LOWORD(wp)==ID_KEY) return 0;
         if (LOWORD(wp)==ID_APPLY) {
             lastAction.clear();
             if (SaveSchedule(w)) lastAction=L"设置已生效。关闭监控窗口后继续在托盘运行。";
@@ -2817,9 +2906,9 @@ static void OpenMonitor()
         RECT area{};
         SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
         if (area.bottom-area.top>100)
-            dpi=(std::min)(dpi,int((area.bottom-area.top-64)*96/590));
+            dpi=(std::min)(dpi,int((area.bottom-area.top-64)*96/618));
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
-        RECT r{0,0,Px(630),Px(590)};
+        RECT r{0,0,Px(630),Px(618)};
         AdjustWindowRect(&r,style,FALSE);
         int width=r.right-r.left,height=r.bottom-r.top;
         dashboard=CreateWindowW(wc.lpszClassName,L"MemTuner",style,
@@ -3364,6 +3453,7 @@ static bool PrintStatusJson()
        + ",\"scheduledMinMemoryPercent\":" + JsonNum(g_cfg.ScheduledMinMemoryPercent)
        + ",\"adaptiveCleaning\":" + JsonBool(g_cfg.AdaptiveCleaning)
        + ",\"protectForegroundProcess\":" + JsonBool(g_cfg.ProtectForegroundProcess)
+       + ",\"gameGuard\":" + JsonBool(g_cfg.gameGuard)
        + ",\"deferWhenFullscreen\":" + JsonBool(g_cfg.DeferWhenFullscreen)
        + ",\"emergencyMemoryPercent\":" + JsonNum(g_cfg.EmergencyMemoryPercent)
        + ",\"monitorRecovery\":" + JsonBool(g_cfg.MonitorRecovery)
@@ -3630,6 +3720,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
         if (g_cfg.bootCleanEnabled)
             ConPrintf(L"                 启动后 %d 秒自动执行一次完整清理\n",
                       g_cfg.bootCleanDelaySec);
+        ConPrintf(L"  游戏保护     : %ls\n",g_cfg.gameGuard?L"开启":L"关闭");
         ConPrintf(L"  全局热键     : %ls (%ls)\n",g_cfg.shortcut.c_str(),g_cfg.standbyKey?L"仅待机":L"常规优化");
         ConPrintf(L"  定时最低占用 %d%%，遵守冷却 %d，分级 %d，前台保护 %d，全屏推迟 %d，紧急 %d%%，回涨监测 %d\n",
                   g_cfg.ScheduledMinMemoryPercent, g_cfg.ScheduledRespectCooldown, g_cfg.AdaptiveCleaning,
@@ -3676,7 +3767,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
             Job once{};
             once.policy.strategy = g_cfg.strategy;
             once.reason = L"命令行清理";
-            if (!DoOptimize(once)) {
+            HWND front=GetForegroundWindow();
+            if ((g_cfg.gameGuard && Fullscreen(front) && !ProtectGame(once.policy,front)) ||
+                !DoOptimize(once)) {
                 ConPrintf(L"清理未执行或未完成，请检查日志。\n");
                 ConsoleDetach();
                 return 1;
