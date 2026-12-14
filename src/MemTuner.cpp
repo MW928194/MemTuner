@@ -3,7 +3,7 @@
 // ----------------------------------------------------------------------------
 //  · 纯 Win32 API 实现，零第三方依赖，可静态编译为单个绿色 exe
 //  · 无任何网络请求，完全离线运行
-//  · 后台常驻，仅一个系统托盘图标（可配置为完全无界面）
+//  · 实时监控、全局热键与托盘后台模式
 //  · 按配置文件设定的间隔检测物理内存使用率，超过阈值自动执行内存回收
 //
 //  编译（MinGW-w64 / MSYS2），见同目录 build.bat：
@@ -62,6 +62,7 @@ enum MenuId {
     IDM_AUTOSTART,
     IDM_TASKSTART,
     IDM_ABOUT,
+    IDM_MONITOR, IDM_STANDBY,
     IDM_EXIT
 };
 
@@ -99,12 +100,14 @@ struct Config {
     int  escalateTopUpSettleSec = 3;    // 补刀前的静置秒数（让脏页沉淀）
     bool selfTrim           = true;   // 每轮检测后给自己瘦身，常驻占用压到 1~2MB
 
+    std::wstring shortcut = L"Ctrl+Alt+Shift+M";
+    bool standbyKey = false;
     bool enableTray         = true;
-    bool showBalloon        = true;
-    bool autoInstallRunKey  = true;   // 首次运行时自动写入开机启动项
+    bool showBalloon        = false;
+    bool autoInstallRunKey  = false;   // 首次运行时自动写入开机启动项
 
     // 开机后立即执行一次清理
-    bool bootCleanEnabled   = true;   // 开机（程序启动）后自动做一次清理
+    bool bootCleanEnabled   = false;   // 开机（程序启动）后自动做一次清理
     int  bootCleanDelaySec  = 90;     // 启动后等待多少秒再清理（避开开机高峰）
 
     // 定时检查与自动清理策略
@@ -499,7 +502,7 @@ L"SelfTrim = true\r\n"
 L"\r\n"
 L"[开机清理]\r\n"
 L"; 程序启动（含开机自启）后是否立即自动执行一次内存清理\r\n"
-L"BootCleanOnStart = true\r\n"
+L"BootCleanOnStart = false\r\n"
 L"\r\n"
 L"; 启动后等待多少秒再清理。建议 60~180，避开开机时各程序争抢内存的高峰\r\n"
 L"BootCleanDelaySeconds = 90\r\n"
@@ -535,7 +538,7 @@ L"; 外壳进程名单，仅当 TrimShellProcesses = true 时才会被修剪\r\n
 L"ShellProcesses = dwm.exe, explorer.exe, audiodg.exe, SearchIndexer.exe, SearchApp.exe, SearchHost.exe, StartMenuExperienceHost.exe, ShellExperienceHost.exe, TextInputHost.exe, ctfmon.exe, RuntimeBroker.exe, MsMpEng.exe, NisSrv.exe, SecurityHealthService.exe, PhoneExperienceHost.exe\r\n"
 L"\r\n"
 L"[界面]\r\n"
-L"; 是否显示系统托盘图标（设为 false 则完全无界面，只能靠 --stop 停止）\r\n"
+L"; 是否显示系统托盘图标（配合 --tray 可无界面运行）\r\n"
 L"EnableTrayIcon = true\r\n"
 L"\r\n"
 L"; 在托盘图标上直接显示内存占用百分比数字，背景色随占用变化（绿 / 橙 / 红）\r\n"
@@ -550,10 +553,14 @@ L"IconWarnPercent = 60\r\n"
 L"IconDangerPercent = 85\r\n"
 L"\r\n"
 L"; 优化完成后是否弹出气泡提示\r\n"
-L"ShowBalloonTips = true\r\n"
+L"ShowBalloonTips = false\r\n"
+L"; 全局热键：Ctrl 或 Alt 配合字母、数字或 F1-F11，可加 Shift，Off 禁用\r\n"
+L"CleanHotkey = Ctrl+Alt+Shift+M\r\n"
+L"; true 表示热键只清待机列表（需管理员），false 使用当前优化策略\r\n"
+L"HotkeyStandbyOnly = false\r\n"
 L"\r\n"
 L"; 首次运行时是否自动写入注册表开机启动项（用户级，无需管理员）\r\n"
-L"AutoInstallOnFirstRun = true\r\n"
+L"AutoInstallOnFirstRun = false\r\n"
 L"\r\n"
 L"[日志]\r\n"
 L"LogEnabled = true\r\n"
@@ -917,7 +924,7 @@ static void LoadConfig()
     g_cfg.escalateTopUpSettleSec = ClampInt(GetIntKv(kv, "escalatetopupsettleseconds", 3), 0, 30);
     g_cfg.selfTrim            = GetBoolKv(kv, "selftrim", true);
 
-    g_cfg.bootCleanEnabled    = GetBoolKv(kv, "bootcleanonstart", true);
+    g_cfg.bootCleanEnabled    = GetBoolKv(kv, "bootcleanonstart", false);
     g_cfg.bootCleanDelaySec   = ClampInt(GetIntKv(kv, "bootcleandelayseconds", 90), 0, 3600);
 
     g_cfg.schedCleanEnabled   = GetBoolKv(kv, "scheduledcleanenabled", false);
@@ -930,9 +937,11 @@ static void LoadConfig()
     g_cfg.EmergencyMemoryPercent = ClampInt(GetIntKv(kv, "emergencymemorypercent", 95), 1, 100);
     g_cfg.MonitorRecovery = GetBoolKv(kv, "monitorrecovery", true);
 
+    g_cfg.shortcut = GetStrKv(kv,"cleanhotkey",L"Ctrl+Alt+Shift+M");
+    g_cfg.standbyKey = GetBoolKv(kv,"hotkeystandbyonly",false);
     g_cfg.enableTray          = GetBoolKv(kv, "enabletrayicon", true);
-    g_cfg.showBalloon         = GetBoolKv(kv, "showballoontips", true);
-    g_cfg.autoInstallRunKey   = GetBoolKv(kv, "autoinstallonfirstrun", true);
+    g_cfg.showBalloon         = GetBoolKv(kv, "showballoontips", false);
+    g_cfg.autoInstallRunKey   = GetBoolKv(kv, "autoinstallonfirstrun", false);
 
     g_cfg.showPercentOnIcon   = GetBoolKv(kv, "showpercentonicon", true);
     g_cfg.iconRefreshSec      = ClampInt(GetIntKv(kv, "iconrefreshseconds", 5), 1, 3600);
@@ -1660,6 +1669,7 @@ struct Job {
     ULONGLONG finished;
     int after;
     bool notify;
+    bool standby;
 };
 
 static bool DoOptimize(Job& job)
@@ -1676,6 +1686,17 @@ static bool DoOptimize(Job& job)
     struct AutoClose { HANDLE h; ~AutoClose() { CloseHandle(h); } } guard{lock};
     ULONGLONG start = GetTickCount64();
     LogLine(L"%ls：本轮策略级别 %d，保护 PID %lu", job.reason, job.policy.strategy, job.policy.foreground);
+    if (job.standby) {
+        LONG rc=0;
+        EnablePrivilege(SE_PROF_SINGLE_PROCESS_NAME);
+        bool ok=SendMemListCommand(MemCmdPurgeStandbyList,&rc);
+        wcscpy(job.message,ok ? L"待机列表已清理" :
+            rc==NT_RC_PRIVILEGE_NOT_HELD ? L"待机列表清理需要管理员权限" : L"待机列表清理失败，请查看日志");
+        LogLine(L"%ls（NTSTATUS=%08lX，耗时 %llu 毫秒）",job.message,(unsigned long)rc,GetTickCount64()-start);
+        job.notify=g_cfg.showBalloon;
+        if (ok) job.finished=GetTickCount64();
+        return ok;
+    }
     OptStats st1;
     RunOptimizePass(false, st1, job.policy);
     if (!st1.valid) return false;
@@ -2045,7 +2066,7 @@ static void RefreshIcon(int pct, bool force)
 
 static void ShowTrayBalloon(const wchar_t* text)
 {
-    if (!g_inTray || !g_cfg.enableTray) return;
+    if (!g_inTray || !g_cfg.enableTray || !g_cfg.showBalloon) return;
 
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
@@ -2253,9 +2274,17 @@ static bool Fullscreen(HWND window)
     return rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom;
 }
 
-static void StartClean(const wchar_t* reason, bool automatic, bool adaptiveAllowed)
+static HWND dashboard;
+static std::wstring lastAction;
+static void StartClean(const wchar_t* reason, bool automatic, bool adaptiveAllowed, bool standby=false)
 {
     if (worker || closing) { LogLine(L"%ls跳过：清理中或正在退出", reason); return; }
+    if (standby && !IsElevated()) {
+        lastAction=L"仅清待机列表需要管理员权限，请从托盘菜单以管理员身份重启。";
+        LogLine(L"%ls",lastAction.c_str());
+        if (dashboard) InvalidateRect(dashboard,NULL,FALSE);
+        return;
+    }
     MemInfo mi = GetMemInfo();
     if (!mi.totalMB || (automatic && g_paused)) { LogLine(L"%ls跳过：暂停或读数无效", reason); return; }
     PassPolicy policy{g_cfg.strategy, 0, adaptiveAllowed && g_cfg.AdaptiveCleaning};
@@ -2272,12 +2301,16 @@ static void StartClean(const wchar_t* reason, bool automatic, bool adaptiveAllow
         policy.strategy = (std::min)(policy.strategy, int(mi.loadPct < 75 ? STRAT_GENTLE : STRAT_BALANCED));
     }
     pending = Job{};
+    pending.standby = standby;
+    lastAction.clear();
     pending.reason = reason;
     pending.policy = policy;
     if (!ArmTimer(g_hWnd, IDT_WORK, 200, NULL)) return;
+    lastAction=L"正在清理…";
     worker = (HANDLE)_beginthreadex(NULL, 0, OptimizeWorker, NULL, 0, NULL);
     if (!worker) {
         KillTimer(g_hWnd, IDT_WORK);
+        lastAction=L"清理线程创建失败，请查看日志。";
         LogLine(L"清理线程创建失败，errno=%d", errno);
     }
 }
@@ -2290,10 +2323,12 @@ static void FinishClean()
     KillTimer(g_hWnd, IDT_WORK);
     if (pending.finished) {
         g_lastOptTick = pending.finished;
-        sampleIndex = g_cfg.MonitorRecovery ? 0 : 3;
+        sampleIndex = g_cfg.MonitorRecovery && !pending.standby ? 0 : 3;
         recoveryBase = pending.after;
-        if (pending.notify && !closing) ShowTrayBalloon(pending.message);
     }
+    lastAction = pending.message[0] ? pending.message : L"清理未完成，请查看日志。";
+    if (pending.notify && !closing && !Fullscreen(GetForegroundWindow())) ShowTrayBalloon(pending.message);
+    if (dashboard) InvalidateRect(dashboard,NULL,FALSE);
     SelfTrimNow();
     if (closing) DestroyWindow(g_hWnd);
 }
@@ -2409,6 +2444,394 @@ static void DoScheduledClean(HWND)
 // ============================================================================
 //  托盘菜单
 // ============================================================================
+
+// 监控窗口只在可见时采样。分页文件取实际分配页，不把提交量当作磁盘占用。
+
+static bool hotkeyActive;
+static bool startVisible;
+
+static constexpr int HOTKEY_CLEAN = 71;
+static constexpr int ID_APPLY = 3000, ID_THRESHOLD = 3001, ID_INTERVAL = 3002, ID_KEY = 3003, ID_MODE = 3004;
+
+static bool ParseShortcut(std::wstring key, UINT& mods, UINT& vk)
+{
+    key = ToLowerW(key);
+    TrimW(key);
+    mods = MOD_NOREPEAT;
+    vk = 0;
+    size_t cut;
+    while ((cut = key.find(L'+')) != std::wstring::npos) {
+        auto part = key.substr(0, cut);
+        TrimW(part);
+        if (part == L"ctrl") mods |= MOD_CONTROL;
+        else if (part == L"alt") mods |= MOD_ALT;
+        else if (part == L"shift") mods |= MOD_SHIFT;
+        else return false;
+        key.erase(0, cut + 1);
+    }
+    TrimW(key);
+    if (key.size() == 1 && ((key[0] >= 'a' && key[0] <= 'z') || (key[0] >= '0' && key[0] <= '9')))
+        vk = towupper(key[0]);
+    else if (key.size() >= 2 && key[0] == 'f') {
+        wchar_t* end = nullptr;
+        long n = wcstol(key.c_str()+1, &end, 10);
+        if (!*end && n >= 1 && n <= 11) vk = VK_F1 + n - 1;
+    }
+    return vk && (mods & (MOD_CONTROL | MOD_ALT));
+}
+
+static void BindShortcut()
+{
+    if (hotkeyActive && !UnregisterHotKey(g_hWnd, HOTKEY_CLEAN))
+        LogLine(L"注销全局热键失败 %lu", GetLastError());
+    hotkeyActive = false;
+    if (ToLowerW(g_cfg.shortcut) == L"off") return;
+    UINT mods, vk;
+    if (!ParseShortcut(g_cfg.shortcut, mods, vk)) {
+        LogLine(L"热键格式无效：%ls", g_cfg.shortcut.c_str());
+        return;
+    }
+    hotkeyActive = RegisterHotKey(g_hWnd, HOTKEY_CLEAN, mods, vk) != FALSE;
+    if (!hotkeyActive) LogLine(L"注册热键 %ls 失败，可能已占用（%lu）", g_cfg.shortcut.c_str(), GetLastError());
+}
+
+struct Paging { ULONGLONG used, total; };
+static BOOL CALLBACK CountPages(void* ctx, PENUM_PAGE_FILE_INFORMATION info, LPCWSTR)
+{
+    auto& pages = *static_cast<Paging*>(ctx);
+    pages.used += info->TotalInUse;
+    pages.total += info->TotalSize;
+    return TRUE;
+}
+struct HeavyProcess { SIZE_T ws; DWORD pid; wchar_t name[MAX_PATH]; };
+struct MonitorData {
+    MemInfo ram{};
+    Paging pages{};
+    bool readable = false;
+    int count = 0;
+    struct Point { double ram, disk; ULONGLONG tick; } history[61]{};
+    HeavyProcess top[5]{};
+    ULONGLONG nextScan = 0;
+};
+static MonitorData live;
+
+static void ScanTop()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { LogLine(L"监控枚举失败 %lu", GetLastError()); return; }
+    for (auto& p : live.top) p = {};
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof(e);
+    if (Process32FirstW(snap, &e)) do {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+        if (!h) continue;
+        PROCESS_MEMORY_COUNTERS m{};
+        BOOL ok = GetProcessMemoryInfo(h, &m, sizeof(m));
+        CloseHandle(h);
+        if (!ok || m.WorkingSetSize <= live.top[4].ws) continue;
+        int i = 4;
+        while (i && m.WorkingSetSize > live.top[i-1].ws) {
+            live.top[i] = live.top[i-1];
+            --i;
+        }
+        live.top[i].pid = e.th32ProcessID;
+        live.top[i].ws = m.WorkingSetSize;
+        lstrcpynW(live.top[i].name, e.szExeFile, MAX_PATH);
+    } while (Process32NextW(snap, &e));
+    else LogLine(L"监控快照读取失败 %lu", GetLastError());
+    CloseHandle(snap);
+}
+
+static void SampleDashboard(HWND w)
+{
+    if (IsIconic(w)) return;
+    auto now = GetTickCount64();
+    live.ram = GetMemInfo();
+    live.pages = {};
+    bool ok = EnumPageFilesW(CountPages, &live.pages) != FALSE;
+    static bool failed;
+    if (!ok && !failed) LogLine(L"分页文件读取失败 %lu", GetLastError());
+    failed = !ok;
+    live.readable = ok;
+    if (live.count == 61) {
+        memmove(live.history, live.history + 1, 60 * sizeof(live.history[0]));
+        --live.count;
+    }
+    live.history[live.count++] = {live.ram.totalMB ? 100.0 * live.ram.usedMB / live.ram.totalMB : -1,
+        ok && live.pages.total ? 100.0 * live.pages.used / live.pages.total : -1, now};
+    if (now >= live.nextScan) { ScanTop(); live.nextScan = now + 5000; }
+    InvalidateRect(w, NULL, FALSE);
+}
+
+static int dpi = 96;
+static int Px(int n) { return MulDiv(n, dpi, 96); }
+static HFONT fonts[3];
+static constexpr COLORREF ink = RGB(24,40,60), muted = RGB(80,100,122),
+    teal = RGB(0,123,111), purple = RGB(104,77,199), red = RGB(191,46,52);
+static void Box(HDC dc, int x, int y, int width, int height, COLORREF color)
+{
+    RECT r{Px(x),Px(y),Px(x+width),Px(y+height)};
+    SetDCBrushColor(dc,color);
+    FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+}
+static void Label(HDC dc, int x, int y, int width, const std::wstring& s, COLORREF color=ink,
+                  int font=0, UINT align=DT_LEFT)
+{
+    RECT r{Px(x),Px(y),Px(x+width),Px(y+(font==2?36:22))};
+    SelectObject(dc,fonts[font]);
+    SetTextColor(dc,color);
+    DrawTextW(dc,s.c_str(),-1,&r,DT_SINGLELINE|DT_NOPREFIX|DT_VCENTER|DT_END_ELLIPSIS|align);
+}
+static void PaintMonitor(HDC dc)
+{
+    const auto& m = live.ram;
+    bool alert = m.loadPct >= 90;
+    COLORREF accent = alert ? red : teal;
+    Box(dc,0,0,630,590,alert ? RGB(255,240,238) : RGB(241,246,250));
+    SetBkMode(dc,TRANSPARENT);
+    Label(dc,22,13,295,L"MemTuner   /   实时监控",ink,1);
+    Label(dc,300,13,308,alert ? L"高内存占用  ·  ≥ 90%" :
+        worker ? L"正在清理…" : g_paused ? L"自动监控已暂停" :
+        IsElevated() ? L"管理员模式" : L"普通模式",accent,1,DT_RIGHT);
+    Box(dc,20,48,590,204,RGB(255,255,255));
+    SYSTEM_INFO sys{};
+    GetSystemInfo(&sys);
+    for (int j=0;j<2;++j) {
+        int x = 36 + j*286;
+        COLORREF c = j ? purple : accent;
+        Label(dc,x,57,102,j?L"分页文件":L"物理内存",c,1);
+        double pct = live.count ? (j?live.history[live.count-1].disk:live.history[live.count-1].ram) : -1;
+        wchar_t text[96];
+        if (pct >= 0) {
+            swprintf(text,96,L"%.1f%%",pct);
+            Label(dc,x,79,122,text,c,2);
+            double scale = sys.dwPageSize / 1073741824.0;
+            swprintf(text,96,L"%.2f / %.2f GiB",j?live.pages.used*scale:m.usedMB/1024.,
+                     j?live.pages.total*scale:m.totalMB/1024.);
+            Label(dc,x+112,89,165,text,muted);
+        } else Label(dc,x,85,230,j && live.readable ? L"未启用" : L"无法读取",muted);
+    }
+    for (int i=0;i<=4;++i) Box(dc,36,124+24*i,555,1,RGB(225,232,240));
+    for (int j=0;j<2 && live.count;++j) {
+        HPEN pen = CreatePen(PS_SOLID,Px(2),j?purple:accent);
+        HGDIOBJ old = SelectObject(dc,pen);
+        bool cont = false;
+        for (int i=0;i<live.count;++i) {
+            const auto& p = live.history[i];
+            auto age = live.history[live.count-1].tick-p.tick;
+            double v = j?p.disk:p.ram;
+            if (age>60000 || v<0) { cont=false; continue; }
+            int x=Px(590-int(age*554/60000)), y=Px(220-int(v*.96));
+            if (cont && p.tick-live.history[i-1].tick<3500) LineTo(dc,x,y);
+            else MoveToEx(dc,x,y,NULL);
+            if (i==live.count-1) LineTo(dc,x+Px(3),y);
+            cont=true;
+        }
+        SelectObject(dc,old); DeleteObject(pen);
+    }
+    Label(dc,36,224,220,L"60 秒前",muted);
+    Label(dc,340,224,254,L"0 – 100%    /    现在",muted,0,DT_RIGHT);
+    Box(dc,20,262,590,164,RGB(255,255,255));
+    Label(dc,36,270,262,L"工作集最大的进程",ink,1);
+    Label(dc,300,270,104,L"PID",muted,0,DT_RIGHT);
+    Label(dc,420,270,174,L"工作集  /  MiB",muted,0,DT_RIGHT);
+    for (int i=0;i<5;++i) {
+        const auto& p=live.top[i];
+        if (!p.pid) continue;
+        int y=297+24*i;
+        Label(dc,36,y,252,p.name);
+        Label(dc,300,y,104,std::to_wstring(p.pid),muted,0,DT_RIGHT);
+        Box(dc,424,y+8,80,6,RGB(231,238,246));
+        Box(dc,424,y+8,int(80.*p.ws/live.top[0].ws),6,accent);
+        Label(dc,510,y,84,std::to_wstring(p.ws/1048576),ink,0,DT_RIGHT);
+    }
+    Label(dc,22,441,78,L"触发阈值");
+    Label(dc,160,441,145,L"%      定时清理间隔");
+    Label(dc,369,441,140,L"分钟（0 关闭）");
+    Label(dc,22,481,76,L"全局热键");
+    Label(dc,22,518,586,lastAction.empty() ? L"热键  "+g_cfg.shortcut+
+          (hotkeyActive ? (g_cfg.standbyKey?L"  ·  仅清待机列表":L"  ·  立即优化") :
+           ToLowerW(g_cfg.shortcut)==L"off"?L"  ·  已关闭":L"  ·  不可用，请检查配置或按键冲突") : lastAction, muted);
+}
+
+static void SyncFields(HWND w)
+{
+    SetDlgItemTextW(w,ID_KEY,g_cfg.shortcut.c_str());
+    CheckDlgButton(w,ID_MODE,g_cfg.standbyKey?BST_CHECKED:BST_UNCHECKED);
+    SetDlgItemInt(w, ID_THRESHOLD, g_cfg.thresholdPct, FALSE);
+    SetDlgItemInt(w, ID_INTERVAL, g_cfg.schedCleanEnabled ? g_cfg.schedCleanMin : 0, FALSE);
+}
+
+static bool SaveSchedule(HWND w)
+{
+    BOOL a,b;
+    UINT threshold=GetDlgItemInt(w,ID_THRESHOLD,&a,FALSE);
+    UINT interval=GetDlgItemInt(w,ID_INTERVAL,&b,FALSE);
+    if (!a || !b || threshold<10 || threshold>99 || (interval && (interval<5 || interval>1440))) {
+        lastAction=L"阈值范围 10–99%，间隔范围 5–1440 分钟，填 0 关闭定时。";
+        return false;
+    }
+    if (worker) { lastAction=L"清理结束后请再次保存。"; return false; }
+    wchar_t key[64]{};
+    GetDlgItemTextW(w,ID_KEY,key,64);
+    std::wstring shortcut=key;
+    TrimW(shortcut);
+    if (shortcut.empty()) shortcut=L"Off";
+    if (ToLowerW(shortcut)!=L"off") {
+        UINT mods,vk;
+        if (!ParseShortcut(shortcut,mods,vk)) {
+            lastAction=L"请用 Ctrl 或 Alt 搭配字母、数字、F1–F11，可加 Shift。填 Off 关闭。";
+            return false;
+        }
+        if (!hotkeyActive || ToLowerW(shortcut)!=ToLowerW(g_cfg.shortcut)) {
+            UINT curMod=0,curVk=0;
+            if (!hotkeyActive || !ParseShortcut(g_cfg.shortcut,curMod,curVk) || curMod!=mods || curVk!=vk) {
+                if (!RegisterHotKey(g_hWnd,72,mods,vk)) {
+                    LogLine(L"热键预检失败 %lu",GetLastError());
+                    lastAction=L"热键被占用或系统不支持，请更换组合。原设置未更改。";
+                    return false;
+                }
+                UnregisterHotKey(g_hWnd,72);
+            }
+        }
+    }
+    auto data=ReadWholeFileA(g_iniPath);
+    if (data.empty() || data.size() >= 4*1024*1024 || WToUtf8(Utf8ToW(data)) != data) return false;
+    // 只改用户编辑的键，保留现有注释、顺序及其他配置。
+    auto replace=[&](const std::string& key,const std::string& value) {
+        for (size_t p=0;p<data.size();) {
+            auto e=data.find('\n',p);
+            auto line=data.substr(p,e-p);
+            auto eq=line.find('=');
+            auto k=line.substr(0,eq);
+            TrimA(k);
+            if (eq!=std::string::npos && !_stricmp(k.c_str(),key.c_str())) {
+                data.replace(p+eq+1,line.size()-eq-1," "+value+(line.back()=='\r'?"\r":""));
+                return;
+            }
+            if (e==std::string::npos) break;
+            p=e+1;
+        }
+        data+="\r\n"+key+" = "+value+"\r\n";
+    };
+    replace("CleanHotkey",WToUtf8(shortcut));
+    replace("HotkeyStandbyOnly",IsDlgButtonChecked(w,ID_MODE)==BST_CHECKED?"true":"false");
+    replace("MemoryThresholdPercent",std::to_string(threshold));
+    replace("ScheduledCleanEnabled",interval?"true":"false");
+    if (interval) replace("ScheduledCleanIntervalMinutes",std::to_string(interval));
+    auto tmp=g_iniPath+L".tmp";
+    if (!WriteWholeFileU8(tmp,L"\ufeff"+Utf8ToW(data)) ||
+        !MoveFileExW(tmp.c_str(),g_iniPath.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return false;
+    SendMessageW(g_hWnd,WM_COMMAND,IDM_RELOAD_CFG,0);
+    return true;
+}
+
+static LRESULT CALLBACK MonitorProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch(msg) {
+    case WM_CREATE: {
+        live = {};
+        lastAction.clear();
+        for(int i=0;i<3;++i)
+            fonts[i]=CreateFontW(-Px(i==2?26:i==1?16:14),0,0,0,i?600:400,FALSE,FALSE,FALSE,
+                DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+        auto child=[&](int id,const wchar_t* name,int x,int y,int width,bool edit=false) {
+            HWND h=CreateWindowExW(edit?WS_EX_CLIENTEDGE:0,edit?L"EDIT":L"BUTTON",name,
+                WS_CHILD|WS_VISIBLE|WS_TABSTOP|(edit?(id==ID_KEY?ES_AUTOHSCROLL:ES_NUMBER|ES_CENTER):(id==ID_MODE?BS_AUTOCHECKBOX:BS_PUSHBUTTON)),
+                Px(x),Px(y),Px(width),Px(30),w,(HMENU)(INT_PTR)id,g_hInst,NULL);
+            if (!h) { LogLine(L"创建监控控件失败 %lu",GetLastError()); return; }
+            SendMessageW(h,WM_SETFONT,(WPARAM)fonts[0],TRUE);
+        };
+        child(ID_THRESHOLD,L"",98,437,55,true);
+        child(ID_INTERVAL,L"",303,437,60,true);
+        child(ID_KEY,L"",98,477,218,true);
+        SendDlgItemMessageW(w,ID_KEY,EM_SETLIMITTEXT,40,0);
+        child(ID_MODE,L"热键仅清待机列表",330,477,165);
+        child(ID_APPLY,L"保存设置",505,477,104);
+        child(IDM_OPT_NOW,L"立即优化",20,546,140);
+        child(IDM_STANDBY,L"仅清待机列表",170,546,140);
+        child(IDM_OPEN_CFG,L"高级配置",320,546,140);
+        child(IDM_RELOAD_CFG,L"重载配置",470,546,140);
+        SyncFields(w);
+        SampleDashboard(w);
+        ArmTimer(w,1,1000,NULL);
+        return 0;
+    }
+    case WM_TIMER: SampleDashboard(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc=BeginPaint(w,&ps);
+        HDC back=CreateCompatibleDC(dc);
+        HBITMAP bitmap=CreateCompatibleBitmap(dc,Px(630),Px(590));
+        if (back && bitmap) {
+            HGDIOBJ old=SelectObject(back,bitmap);
+            PaintMonitor(back);
+            BitBlt(dc,0,0,Px(630),Px(590),back,0,0,SRCCOPY);
+            SelectObject(back,old);
+        } else PaintMonitor(dc);
+        if (back) DeleteDC(back);
+        if (bitmap) DeleteObject(bitmap);
+        EndPaint(w,&ps);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (HIWORD(wp)!=BN_CLICKED) break;
+        if (LOWORD(wp)==ID_MODE || LOWORD(wp)==ID_KEY) return 0;
+        if (LOWORD(wp)==ID_APPLY) {
+            lastAction.clear();
+            if (SaveSchedule(w)) lastAction=L"设置已生效。关闭监控窗口后继续在托盘运行。";
+            else if (lastAction.empty()) {
+                lastAction=L"保存失败，请确认程序目录可写。";
+                LogLine(L"监控设置写入失败 %lu",GetLastError());
+            }
+        } else if (LOWORD(wp)!=ID_THRESHOLD && LOWORD(wp)!=ID_INTERVAL)
+            SendMessageW(g_hWnd,WM_COMMAND,LOWORD(wp),0);
+        InvalidateRect(w,NULL,FALSE);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(w,1);
+        dashboard=NULL;
+        for (auto& font: fonts) { if(font) DeleteObject(font); font=NULL; }
+        if (!worker) SelfTrimNow();
+        return 0;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
+
+static void OpenMonitor()
+{
+    if (!dashboard) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc=MonitorProc;
+        wc.hInstance=g_hInst;
+        wc.lpszClassName=L"MemTuner.Monitor";
+        wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
+        wc.hIcon=LoadIconW(NULL,IDI_APPLICATION);
+        if (!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) {
+            LogLine(L"注册监控窗口失败 %lu",GetLastError()); return;
+        }
+        HDC dc=GetDC(NULL);
+        dpi=GetDeviceCaps(dc,LOGPIXELSX);
+        ReleaseDC(NULL,dc);
+        RECT area{};
+        SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
+        if (area.bottom-area.top>100)
+            dpi=(std::min)(dpi,int((area.bottom-area.top-64)*96/590));
+        DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
+        RECT r{0,0,Px(630),Px(590)};
+        AdjustWindowRect(&r,style,FALSE);
+        int width=r.right-r.left,height=r.bottom-r.top;
+        dashboard=CreateWindowW(wc.lpszClassName,L"MemTuner",style,
+            (area.left+area.right-width)/2,(area.top+area.bottom-height)/2,
+            width,height,NULL,NULL,g_hInst,NULL);
+        if (!dashboard) { LogLine(L"创建监控窗口失败 %lu",GetLastError()); return; }
+    }
+    ShowWindow(dashboard,SW_RESTORE);
+    SetForegroundWindow(dashboard);
+}
+
+
 static void ShowTrayMenu(HWND hWnd)
 {
     POINT pt;
@@ -2420,6 +2843,8 @@ static void ShowTrayMenu(HWND hWnd)
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_DISABLED, IDM_STATUS, stText.c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m,MF_STRING,IDM_MONITOR,L"实时监控与设置");
+    AppendMenuW(m,MF_STRING,IDM_STANDBY,L"仅清待机列表（管理员）");
     AppendMenuW(m, MF_STRING, IDM_OPT_NOW, L"立即执行内存优化");
     if (!IsElevated())
         AppendMenuW(m, MF_STRING, IDM_ELEVATE, L"以管理员权限重启（解锁深度清理）");
@@ -2498,6 +2923,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 所以此时全局 g_hWnd 仍是 NULL。托盘图标必须以有效窗口句柄注册，
         // 否则 Shell_NotifyIcon 会静默失败、图标永远不出现。这里先把它补上。
         g_hWnd = hWnd;
+        BindShortcut();
         g_firstCheckDone = false;
         if (g_cfg.bootCleanEnabled) {
             // 启动后先安排一次"开机清理"；首次常规检测排在它之后，避免刚清完又立刻优化
@@ -2556,27 +2982,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
+    case WM_HOTKEY:
+        if (wParam==HOTKEY_CLEAN && hotkeyActive)
+            StartClean(L"全局热键",false,false,g_cfg.standbyKey);
+        return 0;
     case WM_TRAYICON:
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             ShowTrayMenu(hWnd);
-        } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
-            StartClean(L"手动清理", false, false);
-        } else if (LOWORD(lParam) == WM_LBUTTONUP) {
-            MemInfo mi = GetMemInfo();
-            if (mi.loadPct >= g_cfg.thresholdPct) {
-                std::wstring t = FormatMemStatus(mi) + L"，正在优化…";
-                ShowTrayBalloon(t.c_str());
-                StartClean(L"手动清理", false, false);
-            } else {
-                std::wstring t = FormatMemStatus(mi) + L"，运行正常。双击图标可立即优化。";
-                ShowTrayBalloon(t.c_str());
-            }
-        }
+        } else if (LOWORD(lParam)==WM_LBUTTONUP) OpenMonitor();
         return 0;
 
     case WM_COMMAND:
         switch (LOWORD(wParam))
         {
+        case IDM_MONITOR: OpenMonitor(); break;
+        case IDM_STANDBY: StartClean(L"手动待机清理",false,false,true); break;
         case IDM_OPT_NOW:
             StartClean(L"手动清理", false, false);
             break;
@@ -2605,6 +3025,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_RELOAD_CFG:
             if (worker) { ShowTrayBalloon(L"正在清理，请完成后重试"); return 0; }
             LoadConfig();
+            BindShortcut();
+            lastAction.clear();
+            if (dashboard) SyncFields(dashboard);
             KillTimer(hWnd, IDT_CHECK);
             g_firstCheckDone = true;
             ArmTimer(hWnd, IDT_CHECK, (UINT)(g_cfg.checkIntervalSec * 1000), NULL);
@@ -2667,6 +3090,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return TRUE;
 
     case WM_DESTROY:
+        if (hotkeyActive) UnregisterHotKey(hWnd,HOTKEY_CLEAN);
+        if (dashboard) DestroyWindow(dashboard);
         if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); worker = NULL; }
         KillTimer(hWnd, IDT_CHECK);
         KillTimer(hWnd, IDT_ICON);
@@ -2766,8 +3191,8 @@ static void PrintHelp()
 {
     ConPrintf(L"MemTuner —— 轻量内存守护进程（完全离线，无任何网络请求）\n\n");
     ConPrintf(L"用法: MemTuner.exe [选项]\n\n");
-    ConPrintf(L"  (无参数)      后台运行，显示托盘图标（默认）\n");
-    ConPrintf(L"  --tray        同上，供开机启动项调用\n");
+    ConPrintf(L"  (无参数)      打开实时监控，关闭窗口后留在托盘\n");
+    ConPrintf(L"  --tray        仅在后台运行，供开机启动项调用\n");
     ConPrintf(L"  --once        立即检测一次，超阈值则执行一轮优化后退出\n");
     ConPrintf(L"  --status      只显示当前内存占用情况后退出\n");
     ConPrintf(L"  --json        机器可读输出：单行 UTF-8 JSON（等价于 --status --json）\n");
@@ -2931,6 +3356,9 @@ static bool PrintStatusJson()
        + ",\"bootClean\":"                 + JsonBool(g_cfg.bootCleanEnabled)
        + ",\"bootCleanDelaySec\":"         + JsonNum(g_cfg.bootCleanDelaySec)
        + ",\"scheduledClean\":"            + JsonBool(g_cfg.schedCleanEnabled)
+       + ",\"cleanHotkey\":\"" + JsonEscW(g_cfg.shortcut) + "\""
+       + ",\"hotkeyStandbyOnly\":" + JsonBool(g_cfg.standbyKey)
+       + ",\"autoInstallOnFirstRun\":" + JsonBool(g_cfg.autoInstallRunKey)
        + ",\"scheduledCleanMin\":"         + JsonNum(g_cfg.schedCleanMin)
        + ",\"scheduledRespectCooldown\":" + JsonBool(g_cfg.ScheduledRespectCooldown)
        + ",\"scheduledMinMemoryPercent\":" + JsonNum(g_cfg.ScheduledMinMemoryPercent)
@@ -3026,7 +3454,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
             }
         }
     }
-    (void)optTray;
+    startVisible = !optTray;
     if (optJson) {
         if (optOnce || optInstall || optUninstall || optStop || optInstallTask ||
             optUninstallTask || optElevate || optDumpIcon || optTray || optHelp) {
@@ -3202,6 +3630,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
         if (g_cfg.bootCleanEnabled)
             ConPrintf(L"                 启动后 %d 秒自动执行一次完整清理\n",
                       g_cfg.bootCleanDelaySec);
+        ConPrintf(L"  全局热键     : %ls (%ls)\n",g_cfg.shortcut.c_str(),g_cfg.standbyKey?L"仅待机":L"常规优化");
         ConPrintf(L"  定时最低占用 %d%%，遵守冷却 %d，分级 %d，前台保护 %d，全屏推迟 %d，紧急 %d%%，回涨监测 %d\n",
                   g_cfg.ScheduledMinMemoryPercent, g_cfg.ScheduledRespectCooldown, g_cfg.AdaptiveCleaning,
                   g_cfg.ProtectForegroundProcess, g_cfg.DeferWhenFullscreen, g_cfg.EmergencyMemoryPercent, g_cfg.MonitorRecovery);
@@ -3262,10 +3691,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
 
     // ---------------- 单实例检查 ----------------
     HANDLE hMutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
+    DWORD mutexError = GetLastError();
+    if (!hMutex || mutexError == ERROR_ALREADY_EXISTS) {
+        if (hMutex) CloseHandle(hMutex);
+        if (!hMutex && !FindWindowW(WND_CLASS,NULL)) {
+            LogLine(L"无法建立单实例互斥锁 %lu", mutexError);
+            return 1;
+        }
         if (optTray) return 0;                     // 开机自启场景静默退出
-        MessageBeep(MB_ICONINFORMATION);
+        HWND existing=FindWindowW(WND_CLASS,NULL);
+        if (!existing || !PostMessageW(existing,WM_COMMAND,IDM_MONITOR,0))
+            MessageBoxW(NULL,L"已有实例在运行，请单击托盘图标打开监控。",APP_NAME,MB_OK);
         return 0;
     }
 
@@ -3275,7 +3711,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     if (g_cfg.autoInstallRunKey && !IsAutoStartEnabled() && !IsTaskInstalled()) {
         if (SetAutoStart(true))
             LogLine(L"已自动设置开机自启动（可在托盘菜单中关闭）");
-    } else if (IsTaskInstalled() && IsAutoStartEnabled()) {
+    } else if (g_cfg.autoInstallRunKey && IsTaskInstalled() && IsAutoStartEnabled()) {
         LogLine(L"检测到计划任务与注册表自启同时存在，建议在托盘菜单中关闭其中一个");
     }
 
@@ -3302,9 +3738,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
         return 1;
     }
 
+    if (startVisible) OpenMonitor();
     // 主消息循环
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (dashboard && (msg.hwnd==dashboard || IsChild(dashboard,msg.hwnd)) && IsDialogMessageW(dashboard,&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
