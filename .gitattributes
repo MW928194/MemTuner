@@ -1,1 +1,1 @@
-*.bat -text
+*.bat -text whitespace=cr-at-eol

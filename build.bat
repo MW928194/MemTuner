@@ -7,12 +7,13 @@ rem  产物：MemTuner.exe（静态链接，单文件，零运行库依赖）
 rem ===========================================================================
 setlocal
 
-set SRC=%~dp0src\MemTuner.cpp
-set OUT=%~dp0MemTuner.exe
+set "SRC=%~dp0src\MemTuner.cpp"
+set "OUT=%~dp0MemTuner.exe"
+set "RES=%TEMP%\MemTuner-%RANDOM%-%RANDOM%.o"
 
 rem ---- 自动寻找 g++ ----
 set GXX=
-where g++ >nul 2>nul && set GXX=g++
+for %%G in (g++.exe) do set "GXX=%%~$PATH:G"
 if "%GXX%"=="" if exist "D:\msys64\mingw64\bin\g++.exe" set GXX=D:\msys64\mingw64\bin\g++.exe
 if "%GXX%"=="" if exist "C:\msys64\mingw64\bin\g++.exe" set GXX=C:\msys64\mingw64\bin\g++.exe
 if "%GXX%"=="" (
@@ -21,15 +22,23 @@ if "%GXX%"=="" (
   exit /b 1
 )
 
-echo 使用编译器: %GXX%
+for %%G in ("%GXX%") do set "BIN=%%~dpG"
+set "PATH=%BIN%;%PATH%"
+echo 使用编译器: "%GXX%"
+"%BIN%windres.exe" -J rc -O coff -c 65001 -DRC_INVOKED -i "%SRC%" -o "%RES%"
+if errorlevel 1 (
+  echo [失败] 无法生成版本资源，请检查 MinGW-w64 的 windres。
+  exit /b 1
+)
 echo 正在编译...
 
-"%GXX%" -std=c++17 -O2 -s -municode -mwindows -static -static-libgcc -static-libstdc++ ^
+"%GXX%" -std=c++17 -Wall -Wextra -O2 -s -municode -mwindows -static -static-libgcc -static-libstdc++ ^
   -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
-  -o "%OUT%" "%SRC%" ^
+  -o "%OUT%" "%SRC%" "%RES%" ^
   -lpsapi -lshell32 -luser32 -lgdi32 -ladvapi32
-
-if errorlevel 1 (
+set "BUILD_RC=%ERRORLEVEL%"
+del /q "%RES%"
+if not "%BUILD_RC%"=="0" (
   echo.
   echo [失败] 编译出错。
   pause
@@ -37,7 +46,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [成功] 已生成: %OUT%
+echo [成功] 已生成: "%OUT%"
 for %%A in ("%OUT%") do echo         文件大小: %%~zA 字节
 echo.
 echo 常用命令：

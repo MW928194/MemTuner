@@ -6,13 +6,55 @@
 //  · 实时监控、全局热键与托盘后台模式
 //  · 按配置文件设定的间隔检测物理内存使用率，超过阈值自动执行内存回收
 //
-//  编译（MinGW-w64 / MSYS2），见同目录 build.bat：
-//    g++ -O2 -s -municode -mwindows -static -static-libgcc -static-libstdc++
-//        -finput-charset=UTF-8 -fexec-charset=UTF-8
-//        -o MemTuner.exe MemTuner.cpp -lpsapi -lshell32 -luser32 -lgdi32 -ladvapi32
-//
-//  作者：WorkBuddy 生成   许可：可自由修改使用
+//  原创声明：MemTuner 由梦泽没有睡着（MW928194）主导开发和维护。
+//  早期版本由 WorkBuddy 辅助生成，后续开发使用了 AI 编程工具。
+//  原许可：可自由修改使用。署名不代表第三方版本获得官方认可。
+//  运行项目根目录的 build.bat 嵌入版本资源并构建单文件程序。
 // ============================================================================
+
+#define MT_VERSION "1.2.1"
+#define MT_FILE_VERSION 1,2,1,0
+#define MT_AUTHOR "梦泽没有睡着（MW928194）"
+#define MT_COPYRIGHT "Copyright © 2026 梦泽没有睡着（MW928194）"
+#define MT_HOME "https://github.com/MW928194/MemTuner"
+
+// 同一个文件分别由 windres 和 C++ 编译器处理，避免另维护一份资源文件。
+#ifdef RC_INVOKED
+1 VERSIONINFO
+ FILEVERSION MT_FILE_VERSION
+ PRODUCTVERSION MT_FILE_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", MT_AUTHOR
+            VALUE "FileDescription", "MemTuner 轻量内存监控与清理工具"
+            VALUE "FileVersion", MT_VERSION
+            VALUE "InternalName", "MemTuner"
+            VALUE "LegalCopyright", MT_COPYRIGHT
+            VALUE "OriginalFilename", "MemTuner.exe"
+            VALUE "ProductName", "MemTuner"
+            VALUE "ProductVersion", MT_VERSION
+            VALUE "Comments", MT_HOME
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
+#else
+
+#define MT_WIDEN_(x) L##x
+#define MT_WIDEN(x) MT_WIDEN_(x)
+#define MT_CREDIT L"MemTuner v" MT_WIDEN(MT_VERSION) L"    开发者 " MT_WIDEN(MT_AUTHOR) L"\n" \
+                  L"官方项目 " MT_WIDEN(MT_HOME) L"\n"
 
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0601
@@ -2911,7 +2953,7 @@ static void OpenMonitor()
         RECT r{0,0,Px(630),Px(618)};
         AdjustWindowRect(&r,style,FALSE);
         int width=r.right-r.left,height=r.bottom-r.top;
-        dashboard=CreateWindowW(wc.lpszClassName,L"MemTuner",style,
+        dashboard=CreateWindowW(wc.lpszClassName,L"MemTuner v" MT_WIDEN(MT_VERSION) L"  ·  " MT_WIDEN(MT_AUTHOR),style,
             (area.left+area.right-width)/2,(area.top+area.bottom-height)/2,
             width,height,NULL,NULL,g_hInst,NULL);
         if (!dashboard) { LogLine(L"创建监控窗口失败 %lu",GetLastError()); return; }
@@ -2972,7 +3014,9 @@ static void ShowAbout(HWND hWnd)
     MemInfo mi = GetMemInfo();
     wchar_t buf[1024];
     _snwprintf(buf, 1023,
-        L"MemTuner —— 轻量内存守护进程\n"
+        MT_CREDIT
+        MT_WIDEN(MT_COPYRIGHT) L"\n"
+        L"请从官方 Releases 下载并核对 SHA-256。谨防冒名收费。\n"
         L"\n"
         L"当前状态：%s\n"
         L"检测间隔：每 %d 秒\n"
@@ -2997,7 +3041,7 @@ static void ShowAbout(HWND hWnd)
         g_logPath.c_str());
     buf[1023] = L'\0';
 
-    MessageBoxW(hWnd, buf, L"关于 MemTuner", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(hWnd, buf, L"关于 MemTuner v" MT_WIDEN(MT_VERSION), MB_OK | MB_ICONINFORMATION);
 }
 
 // ============================================================================
@@ -3278,7 +3322,7 @@ static void ConsoleDetach(bool machineOut = false)
 
 static void PrintHelp()
 {
-    ConPrintf(L"MemTuner —— 轻量内存守护进程（完全离线，无任何网络请求）\n\n");
+    ConPrintf(MT_CREDIT L"轻量内存守护进程（完全离线，无任何网络请求）\n\n");
     ConPrintf(L"用法: MemTuner.exe [选项]\n\n");
     ConPrintf(L"  (无参数)      打开实时监控，关闭窗口后留在托盘\n");
     ConPrintf(L"  --tray        仅在后台运行，供开机启动项调用\n");
@@ -3425,6 +3469,7 @@ static bool PrintStatusJson()
     std::string j;
     j.reserve(1024);
     j += "{\"schema\":\"memtuner-status/1\"";
+    j += ",\"version\":\"" MT_VERSION "\",\"developer\":\"" MT_AUTHOR "\",\"homepage\":\"" MT_HOME "\"";
     j += ",\"time\":\"" + JsonEscW(ts) + "\"";
 
     // 拿不到物理内存信息时整段置 null：机器可读契约里 0 会被当成真实数据
@@ -3699,7 +3744,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
             return ok ? 0 : 3;               // 3 = 机器可读输出失败，便于脚本区分
         }
         MemInfo mi = GetMemInfo();
-        ConPrintf(L"MemTuner 状态\n");
+        ConPrintf(L"MemTuner 状态\n" MT_CREDIT);
         int resident = ResidentElevation();
         ConPrintf(L"  常驻管理员权限 : %ls\n", resident < 0 ? L"未运行或未知" : resident ? L"是" : L"否");
         ConPrintf(L"  物理内存总量 : %.2f GB\n", mi.totalMB / 1024.0);
@@ -3847,3 +3892,5 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     }
     return 0;
 }
+
+#endif // RC_INVOKED

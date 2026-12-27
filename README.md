@@ -1,12 +1,16 @@
 # MemTuner
 
+**开发者 · 梦泽没有睡着（MW928194）**
+
+[官方发布页](https://github.com/MW928194/MemTuner/releases)提供免费下载，无需付费激活。请认准仓库 **MW928194/MemTuner**。运行前可按[原创声明与防冒用指南](NOTICE.md)核验文件的 SHA-256。
+
 Windows x64 内存监控与定时清理工具。托盘图标显示内存使用率，支持阈值触发、定时检查、全屏避让和清理后回涨记录。单文件 C++17，使用 Win32 API，本地运行，无需联网。
 
 **[下载 Windows x64 便携包](https://github.com/MW928194/MemTuner/releases/latest/download/MemTuner-win-x64.zip)** · [全部版本及 SHA-256](https://github.com/MW928194/MemTuner/releases)
 
 **[直接下载单文件 MemTuner.exe](https://github.com/MW928194/MemTuner/releases/latest/download/MemTuner.exe)**
 
-## v1.2.0 实时监控
+## v1.2.1 实时监控
 
 ![MemTuner 监控窗口，使用演示数据](monitor-demo.png)
 
@@ -65,6 +69,10 @@ ScheduledMinMemoryPercent = 60
 
 ## 从源码构建
 
-安装 64 位 MinGW-w64，确保 g++ 在 PATH 中。双击 build.bat 编译 src/MemTuner.cpp。发布包为静态链接的 Windows GUI 程序，未进行代码签名。
+安装 64 位 MinGW-w64，确保 g++ 和 windres 在同一个 bin 目录并加入 PATH。双击 build.bat，脚本会从 src/MemTuner.cpp 生成版本资源并编译程序。发布包为静态链接的 Windows GUI 程序，未进行代码签名。
 
 可选的 Measure-MemoryWindow.ps1 用于采样全系统磁盘读写和硬缺页读操作，包含其他应用的活动。运行时生成的 MemTuner.log 和 MemTuner.stats 不随发布包分发。
+
+## 版权与来源
+
+Copyright © 2026 梦泽没有睡着（MW928194）。原有许可“可自由修改使用”保持不变。详见 [NOTICE.md](NOTICE.md)。
